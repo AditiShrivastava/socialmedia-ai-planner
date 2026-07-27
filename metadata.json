@@ -1,0 +1,8 @@
+{
+  "name": "SocialMedia AI Planner",
+  "description": "Full-stack Social Media AI Engine that automates content curation. Features include multimodal image/video analysis via Gemini 3 Flash, automated Google Drive asset extraction, scheduled daily post generation with node-cron, and automated email notifications with curated captions and music suggestions.",
+  "requestFramePermissions": [
+    "camera"
+  ],
+  "prompt": ""
+}
