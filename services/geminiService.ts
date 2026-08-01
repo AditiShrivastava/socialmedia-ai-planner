@@ -35,6 +35,7 @@ const MAX_FALLBACK_PAYLOAD_SIZE = 25 * 1024 * 1024; // 25MB safety margin for fa
 
 
 const SUPPORTED_RAW_EXTENSIONS = ['.nef', '.cr2', '.arw'];
+const SUPPORTED_HEIC_EXTENSIONS = ['.heic', '.heif'];
 
 // --- RAW Image Conversion Logic ---
 
@@ -99,10 +100,30 @@ const convertRawToJpegFile = (rawFile: File): Promise<File> => {
     });
 };
 
+export const isHeicFile = (file: File): boolean => {
+    const extension = `.${file.name.split('.').pop()?.toLowerCase() ?? ''}`;
+    return SUPPORTED_HEIC_EXTENSIONS.includes(extension) || /^image\/hei[cf]$/i.test(file.type);
+};
+
+// iPhone photos are HEIC/HEIF, which browsers other than Safari can't decode.
+// Convert them to JPEG so previews render and the model can read them.
+// Exported so uploads can normalize on ingest — that way the stored file is
+// already web-safe and thumbnails work, not just the analysis call.
+export const convertHeicToJpegFile = async (file: File): Promise<File> => {
+    const { default: heic2any } = await import('heic2any');
+    const converted = await heic2any({ blob: file, toType: 'image/jpeg', quality: 0.92 });
+    const blob = Array.isArray(converted) ? converted[0] : converted;
+    const jpegName = file.name.replace(/\.(heic|heif)$/i, '.jpg');
+    return new File([blob as Blob], jpegName, { type: 'image/jpeg', lastModified: file.lastModified });
+};
+
 const ensureWebCompatibleImage = async (file: File): Promise<File> => {
     const extension = `.${file.name.split('.').pop()?.toLowerCase() ?? ''}`;
     if (SUPPORTED_RAW_EXTENSIONS.includes(extension)) {
         return convertRawToJpegFile(file);
+    }
+    if (isHeicFile(file)) {
+        return convertHeicToJpegFile(file);
     }
     return file;
 };

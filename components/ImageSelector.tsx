@@ -6,9 +6,10 @@ import {
     FileTextIcon, LinkIcon, GlobeIcon, SpinnerIcon, KeyIcon, CheckSquareIcon, CameraIcon
 } from './icons';
 import Loader, { Step } from './Loader';
-import { analyzeImages, generateCaptionForImage, generatePostCaption, generateSongSuggestions, fetchFromGoogleDrive } from '../services/geminiService';
+import { analyzeImages, generateCaptionForImage, generatePostCaption, generateSongSuggestions, fetchFromGoogleDrive, isHeicFile, convertHeicToJpegFile } from '../services/geminiService';
 import { AnalyzedImage } from '../types';
 import { imageDB, IMAGES_CHANGED_EVENT, RESULTS_CHANGED_EVENT } from '../services/dbService';
+import { createReel, isReelSupported } from '../services/reelService';
 
 // Stored image with DB id
 interface StoredImageFile {
@@ -90,7 +91,7 @@ const ImageDropzone = ({ onFilesAdded, disabled }: { onFilesAdded: (files: File[
                 <p className={`font-semibold ${disabled ? 'text-slate-400' : 'text-slate-300'}`}>
                     Click to upload or drag and drop
                 </p>
-                <p className="text-sm">Supports PNG, JPG, GIF & RAW (.nef, .cr2, .arw)</p>
+                <p className="text-sm">Supports PNG, JPG, GIF, iPhone HEIC & RAW (.nef, .cr2, .arw)</p>
             </div>
         </div>
     );
@@ -252,7 +253,6 @@ const ImageSelector: React.FC = () => {
   const [error, setError] = useState<string | null>(null);
   const [songError, setSongError] = useState<string | null>(null);
   const [zoomedImage, setZoomedImage] = useState<DisplayableAnalyzedImage | null>(null);
-  const ffmpegRef = useRef<any | null>(null);
   const stopRequested = useRef(false);
   const [elapsedTime, setElapsedTime] = useState<number | null>(null);
   const [analysisStarted, setAnalysisStarted] = useState(false);
@@ -266,6 +266,11 @@ const ImageSelector: React.FC = () => {
 
   const [isFfmpegLoading, setIsFfmpegLoading] = useState(true);
   const [ffmpegError, setFfmpegError] = useState<string | null>(null);
+
+  // Video clips to weave into the reel alongside the AI-picked photos. Held in
+  // memory only — clips are large, and IndexedDB is reserved for the photo library.
+  const [reelClips, setReelClips] = useState<{ id: number; file: File; previewUrl: string }[]>([]);
+  const reelClipInputRef = useRef<HTMLInputElement>(null);
 
   // New state for reference image
   const [referenceImage, setReferenceImage] = useState<File | null>(null);
@@ -310,10 +315,19 @@ const ImageSelector: React.FC = () => {
     useEffect(() => {
         fetchAndSetImages();
         
-        // Load persisted results
-        imageDB.getResult<DisplayableAnalyzedImage[]>('finalTopImages').then(res => {
+        // Load persisted results. The stored previewUrls are blob URLs from a past
+        // session and no longer resolve after reload, so rebuild them from the images
+        // still in the library (matched by their stored index).
+        imageDB.getResult<DisplayableAnalyzedImage[]>('finalTopImages').then(async res => {
             if (res && res.length > 0) {
-                setFinalTopImages(res);
+                const storedImages = await imageDB.getImages();
+                const rehydrated = res.map(r => {
+                    const source = storedImages[r.index];
+                    // No source left in the library means the stale blob URL would
+                    // render as a black box; blank it so the card shows a placeholder.
+                    return { ...r, previewUrl: source ? URL.createObjectURL(source.file) : '' };
+                });
+                setFinalTopImages(rehydrated);
                 setAnalysisComplete(true);
             }
         });
@@ -335,51 +349,14 @@ const ImageSelector: React.FC = () => {
         };
     }, [fetchAndSetImages]);
 
-    const loadFfmpeg = useCallback(() => {
-        if (ffmpegRef.current) {
-            setIsFfmpegLoading(false);
-            return;
-        }
-        setIsFfmpegLoading(true);
-        setFfmpegError(null);
-    
-        const timeout = 25000;
-        const timer = setTimeout(() => {
-            if (!(window as any).FFmpeg) {
-                setFfmpegError("Video tools failed to load. Check your connection and refresh the page.");
-                setIsFfmpegLoading(false);
-                clearInterval(interval);
-            }
-        }, timeout);
-    
-        const interval = setInterval(() => {
-            if ((window as any).FFmpeg) {
-                const { createFFmpeg } = (window as any).FFmpeg;
-                const ffmpeg = createFFmpeg();
-                ffmpeg.load({ coreURL: "https://unpkg.com/@ffmpeg/core@0.12.6/dist/umd/ffmpeg-core.js" })
-                    .then(() => {
-                        ffmpegRef.current = ffmpeg;
-                        setIsFfmpegLoading(false);
-                    })
-                    .catch((e: Error) => {
-                        console.error("FFmpeg core loading failed:", e);
-                        setFfmpegError("Video tools could not be loaded. Please refresh the page.");
-                        setIsFfmpegLoading(false);
-                    });
-                clearInterval(interval);
-                clearTimeout(timer);
-            }
-        }, 100);
-    
-        return () => {
-            clearInterval(interval);
-            clearTimeout(timer);
-        };
-      }, []);
-
+    // Reel rendering uses built-in browser APIs, so there is nothing to download —
+    // we only need to know whether this browser can record a canvas stream.
     useEffect(() => {
-        loadFfmpeg();
-    }, [loadFfmpeg]);
+        setIsFfmpegLoading(false);
+        if (!isReelSupported()) {
+            setFfmpegError("This browser can't record video. Try Chrome, Edge, or Safari.");
+        }
+    }, []);
 
 
   const resetAnalysisState = () => {
@@ -412,7 +389,8 @@ const ImageSelector: React.FC = () => {
   const handleFilesAdded = async (newFiles: File[]) => {
     const accepted: File[] = [];
     const rejected: {name: string, reason: string}[] = [];
-    const SUPPORTED_RAW_EXTENSIONS = ['.nef', '.cr2', '.arw'];
+    // HEIC/HEIF (iPhone) often arrives with an empty MIME type, so match on extension too.
+    const SUPPORTED_RAW_EXTENSIONS = ['.nef', '.cr2', '.arw', '.heic', '.heif'];
 
     // Create a set of existing file signatures for quick lookup
     const existingFileSignatures = new Set(imageFiles.map(f => `${f.file.name}-${f.file.size}`));
@@ -436,7 +414,9 @@ const ImageSelector: React.FC = () => {
         const newIds: number[] = [];
         for (const file of accepted) {
             try {
-                const id = await imageDB.addImage(file);
+                // iPhone HEIC can't be shown by most browsers, so store a JPEG instead.
+                const storable = isHeicFile(file) ? await convertHeicToJpegFile(file) : file;
+                const id = await imageDB.addImage(storable);
                 newIds.push(id);
             } catch (err) {
                 console.error("Failed to save image to DB:", err);
@@ -993,61 +973,28 @@ const ImageSelector: React.FC = () => {
   
   const handleCreateVideo = async () => {
     if (!analysisResult) return;
-    if (!ffmpegRef.current) {
-        setError("Video tools are not ready. Please wait or refresh the page.");
-        return;
-    }
+
     setIsCreatingVideo(true);
     setError(null);
     try {
-        setVideoCreationStatus('Loading video tools...');
-        const ffmpeg = ffmpegRef.current;
-        
-        setVideoCreationStatus('Fetching image data...');
-        const { fetchFile } = (window as any).FFmpeg;
         const imageFilesForVideo = analysisResult.topImages.map(img => imageFiles[img.index].file);
 
-        for (let i = 0; i < imageFilesForVideo.length; i++) {
-            setVideoCreationStatus(`Processing image ${i + 1}/${imageFilesForVideo.length}...`);
-            const file = imageFilesForVideo[i];
-            const fileName = `img-${i}.${file.name.split('.').pop()}`;
-            await ffmpeg.writeFile(fileName, await fetchFile(file));
-        }
+        const { blob, extension } = await createReel(imageFilesForVideo, ({ message }) => {
+            setVideoCreationStatus(message);
+        });
 
-        setVideoCreationStatus('Encoding video slideshow...');
-        const inputArgs = imageFilesForVideo.flatMap((file, i) => [
-            '-loop', '1', '-t', '3', '-i', `img-${i}.${file.name.split('.').pop()}`
-        ]);
-        
-        const filterComplex = imageFilesForVideo.map((_, i) => `[${i}:v]scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:-1:-1:color=black,setsar=1,fade=t=in:st=0:d=0.5,fade=t=out:st=2.5:d=0.5[v${i}]`).join(';');
-        const concatFilter = imageFilesForVideo.map((_, i) => `[v${i}]`).join('') + `concat=n=${imageFilesForVideo.length}:v=1:a=0[v]`;
-
-        await ffmpeg.exec([
-            ...inputArgs,
-            '-filter_complex', `${filterComplex};${concatFilter}`,
-            '-map', '[v]',
-            '-c:v', 'libx264',
-            '-pix_fmt', 'yuv420p',
-            '-r', '30',
-            'output.mp4'
-        ]);
-        
-        setVideoCreationStatus('Finalizing video...');
-        const data = await ffmpeg.readFile('output.mp4');
-        const blob = new Blob([data], { type: 'video/mp4' });
         const url = URL.createObjectURL(blob);
-        
         const link = document.createElement('a');
         link.href = url;
-        link.download = 'ai-slideshow.mp4';
+        link.download = `instagram-reel.${extension}`;
         document.body.appendChild(link);
         link.click();
         document.body.removeChild(link);
         URL.revokeObjectURL(url);
 
     } catch (e: any) {
-        console.error("Video creation failed:", e);
-        setError(e.message || "Could not create the video slideshow. Please try again.");
+        console.error("Reel creation failed:", e);
+        setError(e.message || "Could not create the reel. Please try again.");
     } finally {
         setIsCreatingVideo(false);
         setVideoCreationStatus('');
@@ -1185,7 +1132,7 @@ const ImageSelector: React.FC = () => {
         {/* Step 2: Select from Library */}
         <div className="bg-slate-800/50 rounded-xl p-6 border border-slate-700 shadow-lg">
             <div className="flex items-center gap-3 mb-4">
-                 <div className="bg-indigo-500/10 text-indigo-400 p-2 rounded-full">
+                 <div className="bg-blue-500/10 text-blue-500 p-2 rounded-full">
                     <CheckSquareIcon className="w-6 h-6" />
                 </div>
                 <h2 className="text-2xl font-semibold text-slate-100">Step 2: Select Images from Library</h2>
@@ -1248,7 +1195,7 @@ const ImageSelector: React.FC = () => {
         {/* New Step: Target Subject */}
         <div className="bg-slate-800/50 rounded-xl p-6 border border-slate-700 shadow-lg">
              <div className="flex items-center gap-3 mb-4">
-                <div className="bg-pink-500/10 text-pink-400 p-2 rounded-full">
+                <div className="bg-blue-500/10 text-blue-500 p-2 rounded-full">
                     <CameraIcon className="w-6 h-6" />
                 </div>
                 <h2 className="text-2xl font-semibold text-slate-100">Step 3: Target Specific Subject (Optional)</h2>
@@ -1275,7 +1222,7 @@ const ImageSelector: React.FC = () => {
                     </button>
                     <button 
                         onClick={() => setIsCameraOpen(true)}
-                        className="flex items-center justify-center gap-2 px-6 py-3 bg-pink-600/80 hover:bg-pink-600 rounded-lg text-white font-semibold transition-all"
+                        className="flex items-center justify-center gap-2 px-6 py-3 bg-slate-700 hover:bg-slate-600 rounded-lg text-slate-200 font-semibold transition-all"
                     >
                         <CameraIcon className="w-5 h-5" />
                         Take Selfie
@@ -1287,7 +1234,7 @@ const ImageSelector: React.FC = () => {
                         <img 
                             src={URL.createObjectURL(referenceImage)} 
                             alt="Reference" 
-                            className="w-48 h-48 object-cover rounded-full border-4 border-pink-500/50 shadow-lg"
+                            className="w-48 h-48 object-cover rounded-full border-4 border-blue-500/50 shadow-lg"
                         />
                         <button
                             onClick={() => setReferenceImage(null)}
@@ -1296,7 +1243,7 @@ const ImageSelector: React.FC = () => {
                             &times;
                         </button>
                     </div>
-                    <p className="mt-3 text-pink-300 font-medium flex items-center gap-2">
+                    <p className="mt-3 text-blue-500 font-medium flex items-center gap-2">
                         <CheckIcon className="w-4 h-4" />
                         Target Set: {referenceImage.name}
                     </p>
@@ -1308,7 +1255,7 @@ const ImageSelector: React.FC = () => {
         {/* Step 4: Criteria */}
         <div className="bg-slate-800/50 rounded-xl p-6 border border-slate-700 shadow-lg">
             <div className="flex items-center gap-3 mb-4">
-                <div className="bg-green-500/10 text-green-400 p-2 rounded-full">
+                <div className="bg-blue-500/10 text-blue-500 p-2 rounded-full">
                     <LightbulbIcon className="w-6 h-6" />
                 </div>
                 <h2 className="text-2xl font-semibold text-slate-100">Step 4: Define Image Criteria</h2>
@@ -1327,7 +1274,7 @@ const ImageSelector: React.FC = () => {
         {/* Step 5: Caption Style */}
         <div className="bg-slate-800/50 rounded-xl p-6 border border-slate-700 shadow-lg">
             <div className="flex items-center gap-3 mb-4">
-                <div className="bg-teal-500/10 text-teal-400 p-2 rounded-full">
+                <div className="bg-blue-500/10 text-blue-500 p-2 rounded-full">
                     <SparklesIcon className="w-6 h-6" />
                 </div>
                 <h2 className="text-2xl font-semibold text-slate-100">Step 5: Describe Caption Style</h2>
@@ -1347,7 +1294,7 @@ const ImageSelector: React.FC = () => {
         {/* Step 6: Analysis Method */}
         <div className="bg-slate-800/50 rounded-xl p-6 border border-slate-700 shadow-lg">
             <div className="flex items-center gap-3 mb-4">
-                <div className="bg-purple-500/10 text-purple-400 p-2 rounded-full">
+                <div className="bg-blue-500/10 text-blue-500 p-2 rounded-full">
                     <SparklesIcon className="w-6 h-6" />
                 </div>
                 <h2 className="text-2xl font-semibold text-slate-100">Step 6: Choose Analysis Method</h2>
@@ -1552,19 +1499,29 @@ const ImageSelector: React.FC = () => {
                                 
                                 <div className="bg-slate-800/50 rounded-xl border border-slate-700 p-6 shadow-lg">
                                     <div className="flex items-center gap-3 mb-3">
-                                        <VideoIcon className="w-6 h-6 text-blue-400" />
-                                        <h3 className="text-xl font-bold text-slate-100">Video Slideshow</h3>
+                                        <VideoIcon className="w-6 h-6 text-blue-500" />
+                                        <h3 className="text-xl font-bold text-slate-100">Instagram Reel</h3>
                                     </div>
-                                    <p className="text-slate-400 text-sm mb-4">Create a social-media-ready video from your top images.</p>
+                                    <p className="text-slate-400 text-sm mb-4">
+                                        Build a vertical 1080&times;1920 reel from your top images, with crossfades and a slow zoom.
+                                    </p>
                                     <button
                                         onClick={handleCreateVideo}
-                                        disabled={isCreatingVideo || isFfmpegLoading || !!ffmpegError}
-                                        className="w-full inline-flex items-center justify-center gap-2 px-4 py-2 bg-blue-600/50 text-blue-200 font-semibold rounded-md hover:bg-blue-600/70 transition-colors disabled:opacity-50"
+                                        disabled={isCreatingVideo || !!ffmpegError}
+                                        className="w-full inline-flex items-center justify-center gap-2 px-4 py-2 bg-blue-600 font-semibold rounded-md hover:bg-blue-500 transition-colors disabled:opacity-50"
                                     >
-                                        <SparklesIcon className="w-5 h-5" />
-                                        {isCreatingVideo ? videoCreationStatus : isFfmpegLoading ? 'Loading Tools...' : ffmpegError ? 'Tools Unavailable' : 'Create Video Slideshow'}
+                                        {isCreatingVideo ? <SpinnerIcon className="w-5 h-5 animate-spin" /> : <VideoIcon className="w-5 h-5" />}
+                                        {isCreatingVideo ? 'Building reel...' : ffmpegError ? 'Not supported' : 'Create Reel'}
                                     </button>
-                                    {ffmpegError && !isFfmpegLoading && (
+                                    {isCreatingVideo && videoCreationStatus && (
+                                        <p className="text-xs text-slate-400 mt-2 text-center font-mono">{videoCreationStatus}</p>
+                                    )}
+                                    {isCreatingVideo && (
+                                        <p className="text-[11px] text-slate-500 mt-2 text-center">
+                                            Recording in real time — keep this tab open.
+                                        </p>
+                                    )}
+                                    {ffmpegError && (
                                         <p className="text-xs text-red-400 mt-2 text-center">{ffmpegError}</p>
                                     )}
                                 </div>
@@ -1580,22 +1537,29 @@ const ImageSelector: React.FC = () => {
                                 style={{ animationDelay: `${i * 30}ms` }}
                              >
                                 <div
-                                    className="relative group cursor-pointer"
-                                    onClick={() => setZoomedImage(image)}
+                                    className={`relative group ${image.previewUrl ? 'cursor-pointer' : ''}`}
+                                    onClick={() => image.previewUrl && setZoomedImage(image)}
                                 >
-                                    <img
-                                        src={image.previewUrl}
-                                        alt={`Rank ${i + 1}`}
-                                        className="w-full h-48 object-contain bg-black"
-                                    />
-                                    <div className="absolute inset-0 bg-black/40 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity">
+                                    {image.previewUrl ? (
+                                        <img
+                                            src={image.previewUrl}
+                                            alt={`Rank ${i + 1}`}
+                                            className="w-full h-48 object-contain bg-slate-900"
+                                        />
+                                    ) : (
+                                        <div className="w-full h-48 flex flex-col items-center justify-center gap-2 bg-slate-900 text-slate-500 px-4 text-center">
+                                            <ImageIcon className="w-6 h-6" />
+                                            <p className="text-xs">This photo is no longer in your library</p>
+                                        </div>
+                                    )}
+                                    {image.previewUrl && <div className="absolute inset-0 bg-black/40 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity">
                                        <svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="white" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line><line x1="11" y1="8" x2="11" y2="14"></line><line x1="8" y1="11" x2="14" y2="11"></line></svg>
+                                    </div>}
+                                    <div className="absolute top-2 left-2 bg-black/70 backdrop-blur-sm text-white text-xs font-mono font-semibold px-2.5 py-1 rounded-md">
+                                        #{i + 1}
                                     </div>
-                                    <div className="absolute top-2 left-2 bg-slate-900/80 text-white text-sm font-bold px-3 py-1 rounded-full">
-                                        Rank #{i + 1}
-                                    </div>
-                                     <div className="absolute top-2 right-2 bg-yellow-400/90 text-slate-900 text-sm font-bold px-3 py-1 rounded-full">
-                                        Score: {image.score}
+                                     <div className="absolute top-2 right-2 bg-blue-600 text-white text-xs font-mono font-semibold px-2.5 py-1 rounded-md">
+                                        {image.score}
                                     </div>
                                 </div>
                                 <div className="p-4 flex-grow flex flex-col">

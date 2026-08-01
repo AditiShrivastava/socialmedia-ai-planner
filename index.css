@@ -1,100 +1,115 @@
 @import "tailwindcss";
 
 /* =====================================================================
-   Creative light theme.
-   The app was authored dark (slate + blue). Instead of rewriting every
-   component, we remap the exact Tailwind color variables it uses so the
-   whole UI re-skins at once — opacity variants and gradients included.
+   FRAME — a photographer's grading console (light).
+   The app was authored dark (slate + blue). We remap the exact Tailwind
+   color variables it uses so the whole UI re-skins at once — into a warm
+   "paper + gallery wall" light palette where the only saturated thing is
+   the photo and a single indigo accent. shadcn-style neutral
+   ramps, one accent, mono instrumentation. Gradients + opacity included.
    ===================================================================== */
 @theme {
-  /* Surfaces (were the darkest slates) -> airy light lavender + white cards */
-  --color-slate-900: #f3eefb;  /* app ground */
+  --font-sans: 'Inter', ui-sans-serif, system-ui, sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+  --font-display: 'Space Grotesk', 'Inter', ui-sans-serif, sans-serif;
+
+  /* Surfaces — warm paper ground + white panels + hairline stone borders.
+     (source used slate-900 as ground and slate-800 as cards; we invert to light) */
+  --color-slate-900: #f7f5f2;  /* app ground (warm paper) */
   --color-slate-800: #ffffff;  /* cards / panels */
-  --color-slate-700: #ece4f7;  /* borders + subtle surfaces */
-  --color-slate-600: #dcd1ef;  /* stronger borders / hover surfaces */
+  --color-slate-700: #e7e3dc;  /* borders + subtle surfaces */
+  --color-slate-600: #d6d1c7;  /* stronger borders / hover surfaces */
 
-  /* Text (were the lightest slates) -> readable dark ink on light */
-  --color-slate-500: #8b83a6;  /* muted */
-  --color-slate-400: #746c93;  /* muted text */
-  --color-slate-300: #514a6c;  /* secondary text */
-  --color-slate-200: #372f50;  /* body text */
-  --color-slate-100: #251e3f;  /* strong text / headings */
+  /* Text — warm stone inks, faint to strong (source used 500..100 lightest→strongest) */
+  --color-slate-500: #a8a29e;  /* faint / captions */
+  --color-slate-400: #79736c;  /* muted text */
+  --color-slate-300: #57534e;  /* secondary text */
+  --color-slate-200: #44403c;  /* body text */
+  --color-slate-100: #1c1917;  /* headings / strong ink */
 
-  /* Accent (replaces blue) -> coral-pink, with violet as the second stop */
-  --color-blue-200: #ffd6e4;
-  --color-blue-300: #ff9dbe;
-  --color-blue-400: #ff5d8f;
-  --color-blue-500: #f8407b;
-  --color-blue-600: #ea3874;
-  --color-teal-200: #cdb6ff;
-  --color-teal-300: #ab88ff;
-  --color-teal-400: #8b5dff;
-  --color-teal-500: #7a4dff;
+  /* Accent (replaces blue) — refined indigo / violet */
+  --color-blue-200: #c7d2fe;
+  --color-blue-300: #a5b4fc;
+  --color-blue-400: #6366f1;
+  --color-blue-500: #4f46e5;
+  --color-blue-600: #4338ca;
 
-  /* Error states -> soft red surfaces + readable dark-red text on the light ground */
-  --color-red-900: #fdeaea;  /* error box background */
-  --color-red-800: #fbd5d5;
-  --color-red-700: #f3b4b4;  /* error border */
-  --color-red-400: #d13b3b;  /* error text */
-  --color-red-300: #c62f2f;
-  --color-red-200: #b31d1d;
+  /* Secondary (replaces teal) — quiet steel, low emphasis */
+  --color-teal-200: #d3dee3;
+  --color-teal-300: #9fb3bd;
+  --color-teal-400: #6f8894;
+  --color-teal-500: #5c7683;
+
+  /* Errors — soft red surfaces + legible deep-red text on the light ground */
+  --color-red-900: #fdf2f0;
+  --color-red-800: #fbe2dd;
+  --color-red-700: #f3c4bb;
+  --color-red-400: #c33b28;
+  --color-red-300: #b0331f;
+  --color-red-200: #97291a;
 }
 
-/* Bare white text (headings) -> dark ink so it reads on the light ground */
+/* Display type for headings without touching every component */
+h1, h2, h3, .font-display {
+  font-family: var(--font-display);
+  letter-spacing: -0.02em;
+}
+
+/* Headings ("text-white" in the source) read as dark ink on the paper ground */
 .text-white { color: var(--color-slate-100) !important; }
 .hover\:text-white:hover { color: var(--color-slate-100) !important; }
 
-/* ...but keep light text on saturated buttons / chips / image overlays.
-   Exclude gradient text (.text-transparent + bg-clip-text) so titles keep their fill. */
-[class*="bg-blue-6"]:not(.text-transparent), [class*="bg-blue-5"]:not(.text-transparent),
+/* Solid/high-opacity accent surfaces get white text for legible primary actions.
+   Pale tint chips (/10, /50) keep their own colored text. Gradient text keeps its fill. */
+[class*="bg-blue-6"]:not([class*="/10"]):not([class*="/50"]):not(.text-transparent),
+[class*="bg-blue-5"]:not([class*="/10"]):not([class*="/50"]):not(.text-transparent),
+[class*="from-blue-5"]:not(.text-transparent), [class*="from-blue-4"]:not(.text-transparent),
+[class*="to-blue-6"]:not(.text-transparent),
 [class*="bg-red-6"]:not(.text-transparent), [class*="bg-red-5"]:not(.text-transparent),
-[class*="bg-pink-6"]:not(.text-transparent), [class*="bg-indigo-6"]:not(.text-transparent),
-[class*="bg-black"]:not(.text-transparent), [class*="from-blue-5"]:not(.text-transparent),
-[class*="from-blue-4"]:not(.text-transparent) {
-  color: #fff !important;
+[class*="bg-indigo-6"]:not(.text-transparent), [class*="bg-pink-6"]:not(.text-transparent),
+[class*="bg-black"]:not(.text-transparent) {
+  color: #fafaf9 !important;
 }
 
-/* Soft creative ground behind the (opaque) app shell fallback */
+/* ===== Paper ground: faint contact-sheet grid + warm top light ===== */
 html, body { margin: 0; padding: 0; }
 body {
-  background:
-    radial-gradient(1100px 640px at 10% -10%, #ffe4ef 0%, transparent 55%),
-    radial-gradient(1000px 700px at 110% 6%, #e9dfff 0%, transparent 55%),
-    linear-gradient(180deg, #fbf8ff 0%, #f3eefb 100%);
+  background-color: #f7f5f2;
+  background-image:
+    linear-gradient(to right, rgba(30, 27, 60, 0.03) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(30, 27, 60, 0.03) 1px, transparent 1px);
+  background-size: 46px 46px;
   background-attachment: fixed;
   color: var(--color-slate-200);
-  font-family: 'Inter', ui-sans-serif, system-ui, sans-serif;
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
 }
-
-/* Give the main panels gentle, consistent elevation on the light ground */
-[class*="rounded-2xl"][class*="border-slate-700"],
-[class*="rounded-xl"][class*="border-slate-700"] {
-  box-shadow: 0 10px 30px -18px rgba(90, 45, 130, 0.28);
-}
-
-/* ===== Floating "sticker" background layer ===== */
-.sticker-layer {
+/* Warm gallery light washing down from the top */
+body::before {
+  content: "";
   position: fixed;
   inset: 0;
   z-index: 0;
   pointer-events: none;
-  overflow: hidden;
+  background:
+    radial-gradient(1000px 560px at 50% -12%, rgba(99, 102, 241, 0.10) 0%, transparent 60%),
+    linear-gradient(180deg, rgba(255, 255, 255, 0.5) 0%, transparent 26%);
 }
-.sticker {
-  position: absolute;
-  font-size: var(--s, 44px);
-  line-height: 1;
-  opacity: 0.5;
-  filter: drop-shadow(0 3px 2px rgba(90, 50, 130, 0.18));
-  transform: rotate(var(--r, 0deg));
-  animation: sticker-float 9s ease-in-out infinite;
-  animation-delay: var(--d, 0s);
-  will-change: transform, translate;
+
+/* Panels: white cards lifted off the paper with a soft, warm shadow + hairline */
+[class*="rounded-2xl"][class*="border-slate-700"],
+[class*="rounded-xl"][class*="border-slate-700"] {
+  box-shadow:
+    0 1px 2px rgba(28, 25, 23, 0.04),
+    0 18px 40px -24px rgba(40, 34, 90, 0.22);
 }
-@keyframes sticker-float {
-  0%, 100% { translate: 0 0; }
-  50% { translate: 0 -14px; }
-}
+
+/* Selection ring on chosen frames */
+[class*="border-blue-4"] { box-shadow: 0 0 0 1px rgba(79, 70, 229, 0.45); }
+
+/* Legacy sticker layer is retired — keep the classes inert if referenced */
+.sticker-layer, .sticker { display: none !important; }
+
 @media (prefers-reduced-motion: reduce) {
-  .sticker { animation: none; }
+  * { animation-duration: 0.001ms !important; animation-iteration-count: 1 !important; }
 }

@@ -181,7 +181,7 @@ const VideoCaptioner: React.FC = () => {
         {/* Step 2: Caption Style */}
         <div className="bg-slate-800/50 rounded-xl p-6 border border-slate-700 shadow-lg">
             <div className="flex items-center gap-3 mb-4">
-                <div className="bg-teal-500/10 text-teal-400 p-2 rounded-full">
+                <div className="bg-blue-500/10 text-blue-500 p-2 rounded-full">
                     <SparklesIcon className="w-6 h-6" />
                 </div>
                 <h2 className="text-2xl font-semibold text-slate-100">Step 2: Describe Caption Style</h2>

@@ -6,7 +6,7 @@ Built with React, TypeScript, Vite, Tailwind, and the Gemini API.
 
 ## Features
 
-- **🖼️ Image Selector** — Upload a batch of photos (JPG/PNG/GIF and RAW `.nef`/`.cr2`/`.arw`), describe what "good" means for your post, and get an AI-ranked shortlist with a 1–100 score and a one-line reason for each image. Uses structured JSON output for reliable, sortable results.
+- **🖼️ Image Selector** — Upload a batch of photos (JPG/PNG/GIF, iPhone HEIC/HEIF, and RAW `.nef`/`.cr2`/`.arw`), describe what "good" means for your post, and get an AI-ranked shortlist with a 1–100 score and a one-line reason for each image. Uses structured JSON output for reliable, sortable results. HEIC files are converted to JPEG on upload so they preview and analyze anywhere.
 - **✍️ Captions & soundtrack** — Generates a social-ready caption for the winning set plus per-image captions, and suggests trending songs to match the mood.
 - **📅 Today's Pick (Daily Hub)** — Curates the best shot from your recent uploads into a ready-to-post pick with caption, score, and audio suggestions.
 - **🎬 Video Captioner** — Upload a short clip and generate an engaging, on-brand caption.
