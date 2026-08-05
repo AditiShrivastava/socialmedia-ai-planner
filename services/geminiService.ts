@@ -1,4 +1,5 @@
 import { GoogleGenAI, Type } from "@google/genai";
+import type { ReelPlan } from "./reelService";
 import { AnalysisResult, AnalyzedImage } from '../types';
 
 // Declare LibRaw as it's loaded from a global script tag in index.html
@@ -568,7 +569,7 @@ Your entire response MUST be a valid JSON object with the following structure: {
   }
 };
 
-export const generateCaptionForImage = async (imageFile: File, reason: string, captionPrompt: string): Promise<string> => {
+export const generateCaptionForImage = async (imageFile: File, reason: string, captionPrompt: string, profile?: ContentProfile | null): Promise<string> => {
     const ai = getAI();
     if (!ai) throw new Error("Gemini API Key is not configured.");
 
@@ -577,7 +578,9 @@ export const generateCaptionForImage = async (imageFile: File, reason: string, c
     const { mimeType, data } = await fileToBase64(resizedFile);
     const imagePart = { inlineData: { mimeType, data } };
 
-    const fullPrompt = `You are a creative social media expert. Write a caption in the FIRST PERSON (I, me, we) as if you are the user posting this to your own Instagram account. Keep the tone casual, trendy, and authentic. Based on the image and its analysis ("${reason}"), follow this style: "${captionPrompt}". Respond with ONLY the caption text.`;
+    const fullPrompt = `You are a creative social media expert. Write a caption in the FIRST PERSON (I, me, we) as if you are the user posting this to your own Instagram account. Keep the tone casual, trendy, and authentic. Based on the image and its analysis ("${reason}"), follow this style: "${captionPrompt}".
+${describeProfile(profile)}
+Respond with ONLY the caption text.`;
     const textPart = { text: fullPrompt };
 
     try {
@@ -592,7 +595,7 @@ export const generateCaptionForImage = async (imageFile: File, reason: string, c
     }
 };
 
-export const generatePostCaption = async (topImagesData: { reason: string; score: number }[], selectionPrompt: string, captionPrompt: string, imageFiles: File[]): Promise<string> => {
+export const generatePostCaption = async (topImagesData: { reason: string; score: number }[], selectionPrompt: string, captionPrompt: string, imageFiles: File[], profile?: ContentProfile | null): Promise<string> => {
     const ai = getAI();
     if (!ai) throw new Error("Gemini API Key is not configured.");
 
@@ -616,6 +619,7 @@ export const generatePostCaption = async (topImagesData: { reason: string; score
     
     The user's original goal for selecting these photos was: "${selectionPrompt}"
     The desired caption style is: "${captionPrompt}"
+    ${describeProfile(profile)}
     
     The caption should be cohesive, engaging, and perfectly represent the set of images provided. Respond with ONLY the caption text.`;
     
@@ -633,7 +637,7 @@ export const generatePostCaption = async (topImagesData: { reason: string; score
     }
 };
 
-export const generateSongSuggestions = async (topImagesData: { reason: string; score: number }[], selectionPrompt: string, imageFiles: File[]): Promise<string[]> => {
+export const generateSongSuggestions = async (topImagesData: { reason: string; score: number }[], selectionPrompt: string, imageFiles: File[], profile?: ContentProfile | null): Promise<string[]> => {
     const ai = getAI();
     if (!ai) throw new Error("Gemini API Key is not configured.");
 
@@ -654,7 +658,8 @@ export const generateSongSuggestions = async (topImagesData: { reason: string; s
     ${analysisSummary}
     
     The user's original goal was: "${selectionPrompt}"
-    
+    ${describeProfile(profile)}
+
     Suggest a mix of popular English songs and Indian Bollywood songs that perfectly complement these specific photos. For each song, format it as "Song Title by Artist". Respond with ONLY a JSON array of strings.`;
     
     const textPart = { text: fullPrompt };
@@ -758,4 +763,355 @@ export const generateDailyPick = async (imageFiles: File[], indices: number[]): 
         console.error("Daily pick generation failed:", error);
         throw error;
     }
+};
+
+/**
+ * What the photos are actually of. Derived once from the selected shots, then
+ * fed into every downstream generator so captions, hashtags, music and the reel
+ * all speak about the same subject instead of generic filler.
+ */
+export interface ContentProfile {
+    /** e.g. "Indian wedding — mehendi ceremony", "coastal hike at sunset". */
+    occasion: string;
+    /** Where it takes place. */
+    setting: string;
+    /** Emotional register, e.g. "joyful and chaotic", "calm and expansive". */
+    mood: string;
+    /** Who or what is in frame, e.g. "bride with her sisters", "granite peaks". */
+    subjects: string;
+    /** Dominant colours, useful for the reel's look. */
+    palette: string;
+    /** A caption-style instruction tailored to this content. */
+    captionStyle: string;
+    /** The kind of music that fits, e.g. "upbeat Bollywood dhol". */
+    musicVibe: string;
+    /** Ready-to-use hashtags specific to this content. */
+    hashtags: string[];
+}
+
+/** Renders a profile as a prompt block, so every generator describes it the same way. */
+export const describeProfile = (profile?: ContentProfile | null): string => {
+    if (!profile) return '';
+    return `
+CONTENT CONTEXT — these photos are of:
+- Occasion: ${profile.occasion}
+- Setting: ${profile.setting}
+- Subjects: ${profile.subjects}
+- Mood: ${profile.mood}
+- Colours: ${profile.palette}
+- Music that fits: ${profile.musicVibe}
+Everything you write MUST be specific to this. Do not produce generic captions that
+would fit any photo set.`;
+};
+
+/**
+ * Looks at the selected photos and works out what they actually depict.
+ *
+ * This runs once per result set; its output is what makes captions, songs and the
+ * reel content-aware (a wedding set gets wedding language, a nature set gets
+ * nature language) instead of relying on a hardcoded default prompt.
+ */
+export const analyzeContentTheme = async (imageFiles: File[]): Promise<ContentProfile> => {
+    const ai = getAI();
+    if (!ai) throw new Error("Gemini API Key is not configured.");
+
+    // A handful of shots is plenty to establish the theme, and keeps this fast.
+    const sample = imageFiles.slice(0, 6);
+    const imageParts = await Promise.all(sample.map(async (file) => {
+        const webCompatibleFile = await ensureWebCompatibleImage(file);
+        const resizedFile = await resizeImageFile(webCompatibleFile);
+        const { mimeType, data } = await fileToBase64(resizedFile);
+        return { inlineData: { mimeType, data } };
+    }));
+
+    const fullPrompt = `Look carefully at these photos and identify what they actually show.
+
+Be concrete and specific. If it is a wedding, say which ceremony and which culture if you
+can tell. If it is nature, name the landscape and time of day. If it is food, travel, a
+birthday, a pet, or a night out, say so plainly.
+
+Return JSON with:
+- occasion: the specific event or subject
+- setting: where it happens
+- mood: the emotional register
+- subjects: who or what is in frame
+- palette: the dominant colours
+- captionStyle: a one-sentence instruction for writing Instagram captions that suit THESE
+  photos, written in the first person, casual and authentic
+- musicVibe: the kind of music that would score these photos
+- hashtags: 5 specific hashtags (no leading #, no generic tags like "photo" or "instagood")`;
+
+    const response = await ai.models.generateContent({
+        model: "gemini-3-flash-preview",
+        contents: { parts: [{ text: fullPrompt }, ...imageParts] },
+        config: {
+            responseMimeType: "application/json",
+            responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                    occasion: { type: Type.STRING },
+                    setting: { type: Type.STRING },
+                    mood: { type: Type.STRING },
+                    subjects: { type: Type.STRING },
+                    palette: { type: Type.STRING },
+                    captionStyle: { type: Type.STRING },
+                    musicVibe: { type: Type.STRING },
+                    hashtags: { type: Type.ARRAY, items: { type: Type.STRING } },
+                },
+                required: ["occasion", "setting", "mood", "subjects", "palette", "captionStyle", "musicVibe", "hashtags"],
+            },
+        },
+    });
+
+    return JSON.parse(response.text) as ContentProfile;
+};
+
+/** One asset offered to the planner. */
+export interface ReelAsset {
+    /** Index into the file array the renderer will receive. */
+    index: number;
+    kind: 'photo' | 'video';
+    name: string;
+    /** The selection reason from analysis, when the asset is a ranked photo. */
+    note?: string;
+}
+
+/**
+ * Turns a natural-language brief into a declarative reel plan (an edit decision
+ * list) that `createReel` executes deterministically.
+ *
+ * This split — model decides the edit, renderer draws it — is the standard
+ * approach in prompt-driven video tools: the model never touches pixels, so a
+ * bad response degrades to a different edit rather than a broken video.
+ */
+export const generateReelPlan = async (
+    userPrompt: string,
+    assets: ReelAsset[],
+    profile?: ContentProfile | null,
+): Promise<ReelPlan> => {
+    const ai = getAI();
+    if (!ai) throw new Error("Gemini API Key is not configured.");
+
+    const assetList = assets
+        .map(a => `- source ${a.index}: ${a.kind}${a.note ? ` — ${a.note}` : ''} (${a.name})`)
+        .join('\n');
+
+    const fullPrompt = `You are editing a vertical Instagram reel. Produce an edit plan.
+
+THE BRIEF FROM THE USER:
+"${userPrompt || 'A polished highlight reel of these moments.'}"
+${describeProfile(profile)}
+
+AVAILABLE SOURCES:
+${assetList}
+
+Rules:
+- Use the sources that best serve the brief. You may reorder them, and you may leave
+  weak ones out. Every "source" value must be one of the indices listed above.
+- Open with the strongest shot and build to a satisfying close.
+- duration: photos 1.2-3.5 seconds, videos 1.5-5 seconds. Match the pacing to the
+  brief — an energetic brief means shorter holds, a romantic or calm one means longer.
+- transition: one of fade, slideUp, slideDown, slideLeft, slideRight, grow. Vary them,
+  and pick ones that suit the mood (slides feel punchy, fade and grow feel soft).
+- motion: "in" (slow push in), "out" (slow pull back), or "none". Alternate so the reel
+  does not feel uniform. Videos should use "none".
+- title: OPTIONAL. Only include short on-screen text (max 4 words) if the brief asks for
+  text, or if a title genuinely adds something. Most clips should have no title.
+  Titles must reference the real content of the photos, never generic filler.
+
+Respond with ONLY the JSON plan.`;
+
+    const response = await ai.models.generateContent({
+        model: "gemini-3-flash-preview",
+        contents: { parts: [{ text: fullPrompt }] },
+        config: {
+            responseMimeType: "application/json",
+            responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                    mood: { type: Type.STRING },
+                    clips: {
+                        type: Type.ARRAY,
+                        items: {
+                            type: Type.OBJECT,
+                            properties: {
+                                source: { type: Type.INTEGER },
+                                duration: { type: Type.NUMBER },
+                                transition: { type: Type.STRING },
+                                motion: { type: Type.STRING },
+                                title: { type: Type.STRING },
+                            },
+                            required: ["source", "duration", "transition", "motion"],
+                        },
+                    },
+                },
+                required: ["mood", "clips"],
+            },
+        },
+    });
+
+    return JSON.parse(response.text) as ReelPlan;
+};
+
+/**
+ * A single beat of a scroll-driven photo story. `imageIndex` points into the
+ * array of photos handed to `generateStory`, in the order the story should read.
+ */
+export interface StoryScene {
+    imageIndex: number;
+    /** Short beat title (2-5 words). */
+    heading: string;
+    /** One or two sentences of narration for this photo. */
+    narration: string;
+}
+
+export interface GeneratedStory {
+    title: string;
+    subtitle: string;
+    scenes: StoryScene[];
+    /** A short closing line to end the story on. */
+    closing: string;
+}
+
+/**
+ * Writes a cohesive, content-aware scroll story from a set of photos.
+ *
+ * Fully self-contained: it looks at the actual images (and any caption hints
+ * already generated) so the narrative matches what the photos show — a wedding
+ * set reads as a wedding story, a hike reads as a hike — rather than generic
+ * filler. Powers the standalone Story tab and touches no other feature.
+ */
+export const generateStory = async (
+    imageFiles: File[],
+    captionHints?: string[],
+): Promise<GeneratedStory> => {
+    const ai = getAI();
+    if (!ai) throw new Error("Gemini API Key is not configured.");
+
+    const sample = imageFiles.slice(0, 8);
+    const imageParts = await Promise.all(sample.map(async (file) => {
+        const webCompatibleFile = await ensureWebCompatibleImage(file);
+        const resizedFile = await resizeImageFile(webCompatibleFile);
+        const { mimeType, data } = await fileToBase64(resizedFile);
+        return { inlineData: { mimeType, data } };
+    }));
+
+    const hintBlock = captionHints && captionHints.length > 0
+        ? `\nExisting caption notes you may draw on:\n${captionHints.slice(0, sample.length).map((c, i) => `Photo ${i}: ${c}`).join('\n')}`
+        : '';
+
+    const fullPrompt = `You are a warm, first-person storyteller. Look at these ${sample.length} photos IN ORDER and write a short scroll-story that ties them into one narrative.
+
+Work out what the photos actually show and tell THAT story — a wedding, a trip, a birthday, a quiet day in nature — never generic filler. Write in the first person (I, we), warm and authentic, the way someone captions their own memories.
+${hintBlock}
+
+Return JSON:
+- title: an evocative 2-5 word title for the whole story
+- subtitle: one short line that sets the scene
+- closing: one short line to end on
+- scenes: an array, ONE object per photo, in the order given:
+    - imageIndex: the 0-based position of the photo (0 for the first photo, etc.)
+    - heading: a 2-5 word beat title specific to that photo
+    - narration: one or two sentences of story for that photo, flowing from the previous beat
+
+The scenes must reference what is really visible in each photo and read as a continuous story from first to last.`;
+
+    const response = await ai.models.generateContent({
+        model: "gemini-3-flash-preview",
+        contents: { parts: [{ text: fullPrompt }, ...imageParts] },
+        config: {
+            responseMimeType: "application/json",
+            responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                    title: { type: Type.STRING },
+                    subtitle: { type: Type.STRING },
+                    closing: { type: Type.STRING },
+                    scenes: {
+                        type: Type.ARRAY,
+                        items: {
+                            type: Type.OBJECT,
+                            properties: {
+                                imageIndex: { type: Type.INTEGER },
+                                heading: { type: Type.STRING },
+                                narration: { type: Type.STRING },
+                            },
+                            required: ["imageIndex", "heading", "narration"],
+                        },
+                    },
+                },
+                required: ["title", "subtitle", "closing", "scenes"],
+            },
+        },
+    });
+
+    return JSON.parse(response.text) as GeneratedStory;
+};
+
+/**
+ * Per-photo plan for a seamless carousel: how many 4:5 slides this photo should
+ * span, and where its subject sits horizontally so cropping never cuts people.
+ */
+export interface CarouselSplitPlan {
+    /** Index into the files array passed to `planSeamlessCarousel`. */
+    index: number;
+    /** Slides this photo spans (1 = keep whole; 2-3 = split into a reveal). */
+    slides: number;
+    /** Normalized horizontal centre of the main subject, 0 (left) – 1 (right). */
+    focusX: number;
+}
+
+/**
+ * Looks at each photo and decides how to split it for a seamless carousel.
+ *
+ * Wide/scenic group shots split into 2-3 slides that reveal the whole photo as
+ * the viewer swipes; a single tall subject stays as one slide. `focusX` keeps the
+ * subject centred so the crop to 4:5 never cuts people. Never stretches anything —
+ * that is the renderer's job, using this plan.
+ */
+export const planSeamlessCarousel = async (imageFiles: File[]): Promise<CarouselSplitPlan[]> => {
+    const ai = getAI();
+    if (!ai) throw new Error("Gemini API Key is not configured.");
+
+    const imageParts = await Promise.all(imageFiles.map(async (file) => {
+        const webCompatibleFile = await ensureWebCompatibleImage(file);
+        const resizedFile = await resizeImageFile(webCompatibleFile);
+        const { mimeType, data } = await fileToBase64(resizedFile);
+        return { inlineData: { mimeType, data } };
+    }));
+
+    const fullPrompt = `You are laying out a "seamless carousel" for Instagram, where a photo can be split across
+several 4:5 slides so that swiping right reveals the complete photo.
+
+For EACH photo, in the order given, decide:
+- slides: how many 4:5 (portrait) slides this photo should be split into.
+    - Use 2 or 3 for WIDE photos (landscape, big group shots, scenes) where splitting reveals more of the picture.
+    - Use 1 for photos that are already tall/portrait or centred on a single subject — splitting those would look bad.
+    - Never more than 3.
+- focusX: where the main subject sits horizontally, from 0.0 (far left) to 1.0 (far right), 0.5 if centred.
+    This is used to crop to 4:5 without cutting people off.
+
+Return ONLY a JSON array with one object per photo: { index, slides, focusX }, index being the 0-based position.`;
+
+    const response = await ai.models.generateContent({
+        model: "gemini-3-flash-preview",
+        contents: { parts: [{ text: fullPrompt }, ...imageParts] },
+        config: {
+            responseMimeType: "application/json",
+            responseSchema: {
+                type: Type.ARRAY,
+                items: {
+                    type: Type.OBJECT,
+                    properties: {
+                        index: { type: Type.INTEGER },
+                        slides: { type: Type.INTEGER },
+                        focusX: { type: Type.NUMBER },
+                    },
+                    required: ["index", "slides", "focusX"],
+                },
+            },
+        },
+    });
+
+    return JSON.parse(response.text) as CarouselSplitPlan[];
 };

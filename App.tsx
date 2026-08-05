@@ -1,11 +1,13 @@
 import React, { useState } from 'react';
-import { ImageIcon, SparklesIcon, VideoIcon, CalendarIcon } from './components/icons';
+import { ImageIcon, SparklesIcon, VideoIcon, CalendarIcon, BookOpenIcon, FilmIcon } from './components/icons';
 import ImageSelector from './components/ImageSelector';
 import VideoCaptioner from './components/VideoCaptioner';
 import ImageTimeline from './components/ImageTimeline';
 import DailyHub from './components/DailyHub';
+import StoryBuilder from './components/StoryBuilder';
+import SeamlessCarousel from './components/SeamlessCarousel';
 
-type ActiveTab = 'dailyHub' | 'imageSelector' | 'videoCaptioner' | 'imageTimeline';
+type ActiveTab = 'dailyHub' | 'imageSelector' | 'videoCaptioner' | 'imageTimeline' | 'story' | 'seamlessCarousel';
 
 const App: React.FC = () => {
   const [activeTab, setActiveTab] = useState<ActiveTab>(() => {
@@ -86,6 +88,18 @@ const App: React.FC = () => {
             onClick={() => handleTabChange('imageTimeline')}
           />
           <TabButton
+            icon={<BookOpenIcon className="w-4 h-4" />}
+            label="Scroll Story"
+            isActive={activeTab === 'story'}
+            onClick={() => handleTabChange('story')}
+          />
+          <TabButton
+            icon={<FilmIcon className="w-4 h-4" />}
+            label="Seamless Carousel"
+            isActive={activeTab === 'seamlessCarousel'}
+            onClick={() => handleTabChange('seamlessCarousel')}
+          />
+          <TabButton
             icon={<VideoIcon className="w-4 h-4" />}
             label="Video Captioner"
             isActive={activeTab === 'videoCaptioner'}
@@ -102,6 +116,12 @@ const App: React.FC = () => {
           </div>
           <div className={activeTab === 'imageTimeline' ? '' : 'hidden'}>
             <ImageTimeline />
+          </div>
+          <div className={activeTab === 'story' ? '' : 'hidden'}>
+            <StoryBuilder />
+          </div>
+          <div className={activeTab === 'seamlessCarousel' ? '' : 'hidden'}>
+            <SeamlessCarousel />
           </div>
           <div className={activeTab === 'videoCaptioner' ? '' : 'hidden'}>
             <VideoCaptioner />

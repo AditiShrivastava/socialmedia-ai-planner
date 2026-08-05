@@ -6,7 +6,8 @@ import {
     FileTextIcon, LinkIcon, GlobeIcon, SpinnerIcon, KeyIcon, CheckSquareIcon, CameraIcon
 } from './icons';
 import Loader, { Step } from './Loader';
-import { analyzeImages, generateCaptionForImage, generatePostCaption, generateSongSuggestions, fetchFromGoogleDrive, isHeicFile, convertHeicToJpegFile } from '../services/geminiService';
+import { analyzeImages, generateCaptionForImage, generatePostCaption, generateSongSuggestions, fetchFromGoogleDrive, isHeicFile, convertHeicToJpegFile, analyzeContentTheme, generateReelPlan } from '../services/geminiService';
+import type { ContentProfile, ReelAsset } from '../services/geminiService';
 import { AnalyzedImage } from '../types';
 import { imageDB, IMAGES_CHANGED_EVENT, RESULTS_CHANGED_EVENT } from '../services/dbService';
 import { createReel, isReelSupported } from '../services/reelService';
@@ -272,12 +273,37 @@ const ImageSelector: React.FC = () => {
   const [reelClips, setReelClips] = useState<{ id: number; file: File; previewUrl: string }[]>([]);
   const reelClipInputRef = useRef<HTMLInputElement>(null);
 
+  // What the selected photos are actually of. Derived once per result set and
+  // fed into every generator, so captions, songs and the reel all talk about the
+  // same subject rather than falling back on generic wording.
+  const [contentProfile, setContentProfile] = useState<ContentProfile | null>(null);
+  const [isProfiling, setIsProfiling] = useState(false);
+  const captionPromptTouched = useRef(false);
+
+  // Natural-language brief for the reel edit.
+  const [reelPrompt, setReelPrompt] = useState('');
+  const [reelPlanMood, setReelPlanMood] = useState<string | null>(null);
+
   // New state for reference image
   const [referenceImage, setReferenceImage] = useState<File | null>(null);
   const [isCameraOpen, setIsCameraOpen] = useState(false);
   const refFileInputRef = useRef<HTMLInputElement>(null);
 
   const BATCH_SIZE = 30;
+  const MIN_TOP_COUNT = 1;
+  const MAX_TOP_COUNT = 30;
+
+  // How many top images the analysis surfaces. Defaults to 10; user-adjustable.
+  const [topCount, setTopCount] = useState<number>(() => {
+    const saved = parseInt(localStorage.getItem('topImageCount') || '', 10);
+    return Number.isFinite(saved) && saved >= MIN_TOP_COUNT && saved <= MAX_TOP_COUNT ? saved : 10;
+  });
+
+  const updateTopCount = (value: number) => {
+    const clamped = Math.max(MIN_TOP_COUNT, Math.min(MAX_TOP_COUNT, Math.round(value)));
+    setTopCount(clamped);
+    try { localStorage.setItem('topImageCount', String(clamped)); } catch { /* ignore */ }
+  };
 
   const selectedImages = useMemo(() => imageFiles.filter(img => selectedImageIds.has(img.id)), [imageFiles, selectedImageIds]);
   const totalBatches = useMemo(() => Math.ceil(selectedImages.length / BATCH_SIZE), [selectedImages.length]);
@@ -289,9 +315,9 @@ const ImageSelector: React.FC = () => {
     if (finalTopImages.length === 0 || isLoading) {
         return null;
     }
-    const topN = Math.min(finalTopImages.length, 15);
+    const topN = Math.min(finalTopImages.length, topCount);
     return { topImages: finalTopImages.slice(0, topN) };
-  }, [finalTopImages, isLoading]);
+  }, [finalTopImages, isLoading, topCount]);
 
     const fetchAndSetImages = useCallback(() => {
         imageDB.getImages().then(storedImages => {
@@ -369,7 +395,10 @@ const ImageSelector: React.FC = () => {
     setAnalysisStarted(false);
     setCurrentBatch(0);
     setAnalysisMode('none');
-    
+    // A new photo set means the old content profile no longer describes it.
+    setContentProfile(null);
+    setReelPlanMood(null);
+
     // Clear persisted results
     imageDB.deleteResult('finalTopImages');
     imageDB.deleteResult('postCaption');
@@ -563,11 +592,11 @@ const ImageSelector: React.FC = () => {
         if (stopRequested.current) return;
 
         batchResult.sort((a, b) => b.score - a.score);
-        const top15FromBatch = batchResult.slice(0, 15);
+        const topFromBatch = batchResult.slice(0, topCount);
 
         finalTopImages.forEach(image => URL.revokeObjectURL(image.previewUrl));
 
-        const displayableImages = top15FromBatch.map(image => ({
+        const displayableImages = topFromBatch.map(image => ({
             ...image,
             previewUrl: URL.createObjectURL(imageFiles[image.index].file)
         }));
@@ -599,7 +628,7 @@ const ImageSelector: React.FC = () => {
             setElapsedTime((endTime - startTime) / 1000);
         }
     }
-  }, [isLoading, imageFiles, selectedImages, prompt, currentBatch, BATCH_SIZE, analysisMode, finalTopImages, totalBatches, referenceImage]);
+  }, [isLoading, imageFiles, selectedImages, prompt, currentBatch, BATCH_SIZE, analysisMode, finalTopImages, totalBatches, referenceImage, topCount]);
 
 
   const handleOverallAnalysis = useCallback(async () => {
@@ -659,8 +688,10 @@ const ImageSelector: React.FC = () => {
 
       for (const batchResult of batchResults) {
         batchResult.sort((a, b) => b.score - a.score);
-        const top5FromBatch = batchResult.slice(0, 5);
-        topCandidatesFromBatches.push(...top5FromBatch);
+        // Keep at least `topCount` candidates per batch so the final ranking can
+        // actually reach the requested number even from a single batch.
+        const topFromBatch = batchResult.slice(0, topCount);
+        topCandidatesFromBatches.push(...topFromBatch);
       }
 
       if (stopRequested.current) return;
@@ -700,7 +731,7 @@ const ImageSelector: React.FC = () => {
       }
 
       finalAnalyzedImages.sort((a, b) => b.score - a.score);
-      const finalTopImagesResult = finalAnalyzedImages.slice(0, 15);
+      const finalTopImagesResult = finalAnalyzedImages.slice(0, topCount);
 
       const displayableFinalImages = finalTopImagesResult.map(image => ({
         ...image,
@@ -736,7 +767,7 @@ const ImageSelector: React.FC = () => {
         setElapsedTime((endTime - startTime) / 1000);
       }
     }
-  }, [imageFiles, selectedImages, prompt, isLoading, BATCH_SIZE, totalBatches, finalTopImages, referenceImage]);
+  }, [imageFiles, selectedImages, prompt, isLoading, BATCH_SIZE, totalBatches, finalTopImages, referenceImage, topCount]);
 
 
   const handleGenerateCaption = useCallback(async (image: DisplayableAnalyzedImage) => {
@@ -744,7 +775,7 @@ const ImageSelector: React.FC = () => {
     setError(null);
     try {
         const originalFile = imageFiles[image.index].file;
-        const caption = await generateCaptionForImage(originalFile, image.reason, captionPrompt);
+        const caption = await generateCaptionForImage(originalFile, image.reason, captionPrompt, contentProfile);
         setCaptions(prev => {
             const newCaptions = { ...prev, [image.index]: caption };
             imageDB.saveResult('captions', newCaptions);
@@ -755,7 +786,7 @@ const ImageSelector: React.FC = () => {
     } finally {
         setIsGeneratingCaption(prev => ({ ...prev, [image.index]: false }));
     }
-  }, [imageFiles, captionPrompt]);
+  }, [imageFiles, captionPrompt, contentProfile]);
 
   const handleGeneratePostCaption = useCallback(async () => {
     if (!analysisResult) return;
@@ -767,7 +798,7 @@ const ImageSelector: React.FC = () => {
     try {
         const topImagesData = analysisResult.topImages.map(({ reason, score }) => ({ reason, score }));
         const topImageFiles = analysisResult.topImages.map(img => imageFiles[img.index].file);
-        const newCaption = await generatePostCaption(topImagesData, prompt, captionPrompt, topImageFiles);
+        const newCaption = await generatePostCaption(topImagesData, prompt, captionPrompt, topImageFiles, contentProfile);
         setPostCaption(newCaption);
         imageDB.saveResult('postCaption', newCaption);
     } catch (captionError: any) {
@@ -776,7 +807,7 @@ const ImageSelector: React.FC = () => {
     } finally {
         setIsGeneratingPostCaption(false);
     }
-  }, [analysisResult, prompt, captionPrompt]);
+  }, [analysisResult, prompt, captionPrompt, contentProfile]);
   
   const handleGenerateSongs = useCallback(async () => {
     if (!analysisResult) return;
@@ -787,7 +818,7 @@ const ImageSelector: React.FC = () => {
     try {
         const topImagesData = analysisResult.topImages.map(({ reason, score }) => ({ reason, score }));
         const topImageFiles = analysisResult.topImages.map(img => imageFiles[img.index].file);
-        const songs = await generateSongSuggestions(topImagesData, prompt, topImageFiles);
+        const songs = await generateSongSuggestions(topImagesData, prompt, topImageFiles, contentProfile);
         setSongSuggestions(songs);
         imageDB.saveResult('songSuggestions', songs);
     } catch (err: any) {
@@ -797,7 +828,7 @@ const ImageSelector: React.FC = () => {
     } finally {
         setIsGeneratingSongs(false);
     }
-  }, [analysisResult, prompt, imageFiles]);
+  }, [analysisResult, prompt, imageFiles, contentProfile]);
   
   const handleDownloadZip = async () => {
     if (!analysisResult || analysisResult.topImages.length === 0) return;
@@ -880,7 +911,7 @@ const ImageSelector: React.FC = () => {
             
             let caption = 'Caption could not be generated.';
             try {
-                caption = await generateCaptionForImage(originalFile, image.reason, captionPrompt);
+                caption = await generateCaptionForImage(originalFile, image.reason, captionPrompt, contentProfile);
             } catch (captionError) {
                 console.error(`Failed to generate caption for PDF (Image index ${image.index}):`, captionError);
             }
@@ -971,17 +1002,131 @@ const ImageSelector: React.FC = () => {
     }
   };
   
+  /**
+   * Works out what the top photos actually depict, once per result set.
+   *
+   * The default caption style is generic on purpose — it has to be, before we
+   * know what the photos are. Once we do, we replace it with a style tailored to
+   * the content (wedding photos get wedding language, landscapes get landscape
+   * language), unless the user has already typed their own.
+   */
+  useEffect(() => {
+    if (finalTopImages.length === 0 || contentProfile || isProfiling) return;
+
+    let cancelled = false;
+    const files = finalTopImages
+        .map(img => imageFiles[img.index]?.file)
+        .filter((f): f is File => !!f);
+    if (files.length === 0) return;
+
+    setIsProfiling(true);
+    analyzeContentTheme(files)
+        .then(profile => {
+            if (cancelled) return;
+            setContentProfile(profile);
+            if (!captionPromptTouched.current && profile.captionStyle) {
+                setCaptionPrompt(profile.captionStyle);
+            }
+        })
+        .catch(err => {
+            // Non-fatal: every generator still works without a profile.
+            console.warn('Could not profile photo content:', err);
+        })
+        .finally(() => { if (!cancelled) setIsProfiling(false); });
+
+    return () => { cancelled = true; };
+  }, [finalTopImages, imageFiles, contentProfile, isProfiling]);
+
+  const handleReelClipsAdded = (files: File[]) => {
+    const clips = files.filter(f => f.type.startsWith('video/') || /\.(mp4|mov|webm|m4v)$/i.test(f.name));
+    const rejected = files.length - clips.length;
+    if (rejected > 0) {
+        setError(`${rejected} file${rejected > 1 ? 's were' : ' was'} not a video and was skipped.`);
+    }
+    if (clips.length === 0) return;
+    setReelClips(prev => [
+        ...prev,
+        ...clips.map((file, i) => ({
+            id: Date.now() + i,
+            file,
+            previewUrl: URL.createObjectURL(file),
+        })),
+    ]);
+  };
+
+  const handleRemoveReelClip = (id: number) => {
+    setReelClips(prev => {
+        const target = prev.find(c => c.id === id);
+        if (target) URL.revokeObjectURL(target.previewUrl);
+        return prev.filter(c => c.id !== id);
+    });
+  };
+
+  // Release clip preview URLs when the component goes away.
+  useEffect(() => {
+    return () => {
+        reelClips.forEach(c => URL.revokeObjectURL(c.previewUrl));
+    };
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  /**
+   * Spreads the video clips evenly through the AI-picked photos so the reel
+   * alternates between stills and motion instead of showing all photos, then all
+   * clips.
+   */
+  const buildReelPlaylist = (photos: File[], clips: File[]): File[] => {
+    if (clips.length === 0) return photos;
+    if (photos.length === 0) return clips;
+
+    const out: File[] = [];
+    const gap = photos.length / (clips.length + 1);
+    let nextClip = 0;
+    for (let i = 0; i < photos.length; i++) {
+        out.push(photos[i]);
+        // Drop a clip in once we pass each evenly spaced slot.
+        while (nextClip < clips.length && i + 1 >= Math.round(gap * (nextClip + 1))) {
+            out.push(clips[nextClip]);
+            nextClip++;
+        }
+    }
+    while (nextClip < clips.length) out.push(clips[nextClip++]);
+    return out;
+  };
+
   const handleCreateVideo = async () => {
     if (!analysisResult) return;
 
     setIsCreatingVideo(true);
     setError(null);
     try {
-        const imageFilesForVideo = analysisResult.topImages.map(img => imageFiles[img.index].file);
+        const topPhotos = analysisResult.topImages.map(img => imageFiles[img.index].file);
+        const playlist = buildReelPlaylist(topPhotos, reelClips.map(c => c.file));
 
-        const { blob, extension } = await createReel(imageFilesForVideo, ({ message }) => {
+        // Ask the model for an edit plan, then render it deterministically. The
+        // plan is advisory: if it fails or comes back unusable, the renderer
+        // falls back to playlist order rather than failing the export.
+        let plan = null;
+        const photoReasons = new Map<File, string>(
+            analysisResult.topImages.map(img => [imageFiles[img.index].file, img.reason] as [File, string]),
+        );
+        try {
+            setVideoCreationStatus('Planning the edit...');
+            const assets: ReelAsset[] = playlist.map((file, index) => ({
+                index,
+                kind: file.type.startsWith('video/') ? 'video' : 'photo',
+                name: file.name,
+                note: photoReasons.get(file),
+            }));
+            plan = await generateReelPlan(reelPrompt, assets, contentProfile);
+            setReelPlanMood(plan?.mood ?? null);
+        } catch (planError) {
+            console.warn('Reel planning failed; using the default edit.', planError);
+            setReelPlanMood(null);
+        }
+
+        const { blob, extension } = await createReel(playlist, ({ message }) => {
             setVideoCreationStatus(message);
-        });
+        }, plan);
 
         const url = URL.createObjectURL(blob);
         const link = document.createElement('a');
@@ -1285,7 +1430,7 @@ const ImageSelector: React.FC = () => {
             <input
                 type="text"
                 value={captionPrompt}
-                onChange={(e) => setCaptionPrompt(e.target.value)}
+                onChange={(e) => { captionPromptTouched.current = true; setCaptionPrompt(e.target.value); }}
                 placeholder="e.g., Short and engaging, with 3 hashtags"
                 className="w-full p-3 bg-slate-900 border border-slate-600 rounded-md focus:ring-2 focus:ring-blue-500 focus:outline-none transition-shadow text-slate-300"
             />
@@ -1299,6 +1444,42 @@ const ImageSelector: React.FC = () => {
                 </div>
                 <h2 className="text-2xl font-semibold text-slate-100">Step 6: Choose Analysis Method</h2>
             </div>
+
+            {/* How many top images to surface */}
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-6 p-4 bg-slate-900/50 rounded-lg border border-slate-700">
+                <div>
+                    <label htmlFor="top-count" className="text-slate-200 font-semibold">Number of top images</label>
+                    <p className="text-xs text-slate-400 mt-0.5">How many of the best shots to surface. Default 10.</p>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                    <button
+                        onClick={() => updateTopCount(topCount - 1)}
+                        disabled={topCount <= MIN_TOP_COUNT}
+                        className="w-9 h-9 rounded-lg bg-slate-700 text-slate-200 font-bold text-lg hover:bg-slate-600 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+                        aria-label="Fewer images"
+                    >
+                        &minus;
+                    </button>
+                    <input
+                        id="top-count"
+                        type="number"
+                        min={MIN_TOP_COUNT}
+                        max={MAX_TOP_COUNT}
+                        value={topCount}
+                        onChange={(e) => updateTopCount(parseInt(e.target.value, 10) || MIN_TOP_COUNT)}
+                        className="w-16 text-center bg-slate-900 border border-slate-600 rounded-lg px-2 py-1.5 text-slate-100 font-mono font-semibold focus:outline-none focus:border-blue-500 transition-colors"
+                    />
+                    <button
+                        onClick={() => updateTopCount(topCount + 1)}
+                        disabled={topCount >= MAX_TOP_COUNT}
+                        className="w-9 h-9 rounded-lg bg-slate-700 text-slate-200 font-bold text-lg hover:bg-slate-600 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+                        aria-label="More images"
+                    >
+                        +
+                    </button>
+                </div>
+            </div>
+
             <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
                 <div className="bg-slate-900/50 p-4 rounded-lg border border-slate-700 flex flex-col">
                     <h3 className="font-semibold text-slate-200 text-lg">Review Batch by Batch</h3>
@@ -1319,7 +1500,7 @@ const ImageSelector: React.FC = () => {
                 </div>
                 <div className="bg-slate-900/50 p-4 rounded-lg border border-slate-700 flex flex-col">
                     <h3 className="font-semibold text-slate-200 text-lg">Find Overall Best</h3>
-                    <p className="text-sm text-slate-400 mb-4 mt-1 flex-grow">Run a comprehensive, two-phase analysis on all selected images to find the definitive top 15.</p>
+                    <p className="text-sm text-slate-400 mb-4 mt-1 flex-grow">Run a comprehensive, two-phase analysis on all selected images to find the definitive top {topCount}.</p>
                     
                     {imageFiles.length > 0 && selectedImageIds.size === 0 && (
                         <p className="text-xs text-blue-400 mb-2 font-medium italic">Select images in Step 2 to enable</p>
@@ -1503,8 +1684,77 @@ const ImageSelector: React.FC = () => {
                                         <h3 className="text-xl font-bold text-slate-100">Instagram Reel</h3>
                                     </div>
                                     <p className="text-slate-400 text-sm mb-4">
-                                        Build a vertical 1080&times;1920 reel from your top images, with crossfades and a slow zoom.
+                                        Build a vertical 1080&times;1920 reel from your top photos — nothing cropped.
+                                        Describe the edit you want and the AI plans the cut.
                                     </p>
+
+                                    <label htmlFor="reel-prompt" className="block text-xs font-bold text-slate-500 uppercase tracking-wider mb-2">
+                                        Describe your reel
+                                    </label>
+                                    <textarea
+                                        id="reel-prompt"
+                                        value={reelPrompt}
+                                        onChange={(e) => setReelPrompt(e.target.value)}
+                                        disabled={isCreatingVideo}
+                                        placeholder={contentProfile
+                                            ? `e.g. A punchy ${contentProfile.mood.toLowerCase()} edit — quick cuts, build to the best shot`
+                                            : 'e.g. Slow romantic montage, soft transitions, end on the group photo'}
+                                        className="w-full p-3 mb-3 h-20 bg-slate-900 border border-slate-600 rounded-md text-sm text-slate-200 focus:ring-2 focus:ring-blue-500 focus:outline-none transition-shadow disabled:opacity-50"
+                                    />
+
+                                    {contentProfile && (
+                                        <p className="text-[11px] text-slate-500 mb-3 -mt-1">
+                                            Detected: <span className="text-slate-400">{contentProfile.occasion}</span>
+                                            {' — '}captions, music and the edit are tuned to this.
+                                        </p>
+                                    )}
+
+                                    <input
+                                        ref={reelClipInputRef}
+                                        type="file"
+                                        accept="video/*"
+                                        multiple
+                                        className="hidden"
+                                        onChange={(e) => {
+                                            if (e.target.files?.length) handleReelClipsAdded(Array.from(e.target.files));
+                                            e.target.value = '';
+                                        }}
+                                    />
+
+                                    {reelClips.length > 0 && (
+                                        <ul className="mb-3 space-y-2">
+                                            {reelClips.map(clip => (
+                                                <li key={clip.id} className="flex items-center gap-3 bg-slate-900/60 border border-slate-700 rounded-lg p-2">
+                                                    <video
+                                                        src={clip.previewUrl}
+                                                        muted
+                                                        playsInline
+                                                        preload="metadata"
+                                                        className="w-12 h-12 object-cover rounded-md bg-slate-900 shrink-0"
+                                                    />
+                                                    <span className="text-xs text-slate-300 truncate flex-grow">{clip.file.name}</span>
+                                                    <button
+                                                        onClick={() => handleRemoveReelClip(clip.id)}
+                                                        disabled={isCreatingVideo}
+                                                        className="text-slate-500 hover:text-red-400 transition-colors px-2 text-lg leading-none disabled:opacity-40"
+                                                        aria-label={`Remove ${clip.file.name}`}
+                                                    >
+                                                        &times;
+                                                    </button>
+                                                </li>
+                                            ))}
+                                        </ul>
+                                    )}
+
+                                    <button
+                                        onClick={() => reelClipInputRef.current?.click()}
+                                        disabled={isCreatingVideo}
+                                        className="w-full mb-3 inline-flex items-center justify-center gap-2 px-4 py-2 bg-slate-700 text-slate-200 font-semibold rounded-md hover:bg-slate-600 transition-colors disabled:opacity-50"
+                                    >
+                                        <UploadCloudIcon className="w-5 h-5" />
+                                        {reelClips.length > 0 ? 'Add more clips' : 'Add video clips (optional)'}
+                                    </button>
+
                                     <button
                                         onClick={handleCreateVideo}
                                         disabled={isCreatingVideo || !!ffmpegError}
@@ -1515,6 +1765,11 @@ const ImageSelector: React.FC = () => {
                                     </button>
                                     {isCreatingVideo && videoCreationStatus && (
                                         <p className="text-xs text-slate-400 mt-2 text-center font-mono">{videoCreationStatus}</p>
+                                    )}
+                                    {!isCreatingVideo && reelPlanMood && (
+                                        <p className="text-[11px] text-slate-500 mt-2 text-center">
+                                            Last edit: <span className="text-slate-400">{reelPlanMood}</span>
+                                        </p>
                                     )}
                                     {isCreatingVideo && (
                                         <p className="text-[11px] text-slate-500 mt-2 text-center">

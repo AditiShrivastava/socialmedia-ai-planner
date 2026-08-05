@@ -110,6 +110,16 @@ body::before {
 /* Legacy sticker layer is retired — keep the classes inert if referenced */
 .sticker-layer, .sticker { display: none !important; }
 
+/* The Scroll Story / Insta Reel players are dark, full-screen surfaces. The global
+   light-theme rule remaps bare `.text-white` to dark ink, which would darken their
+   titles — restore true white inside the players only. Scoped, so no other feature
+   is affected. */
+.story-player .text-white, .reel-player .text-white { color: #fff !important; }
+
+/* Hide the horizontal filmstrip's scrollbar in the reel player. */
+.reel-strip { scrollbar-width: none; }
+.reel-strip::-webkit-scrollbar { display: none; }
+
 @media (prefers-reduced-motion: reduce) {
   * { animation-duration: 0.001ms !important; animation-iteration-count: 1 !important; }
 }

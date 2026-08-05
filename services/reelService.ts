@@ -150,7 +150,39 @@ const coverScale = (m: Drawable) => {
   return Math.max(REEL_WIDTH / w, REEL_HEIGHT / h);
 };
 
-type Transition = 'fade' | 'slideUp' | 'slideLeft' | 'grow';
+/**
+ * Transitions the renderer knows how to draw. A plan may only name one of these
+ * — anything else falls back to 'fade'.
+ */
+export const REEL_TRANSITIONS = [
+  'fade', 'slideUp', 'slideDown', 'slideLeft', 'slideRight', 'grow',
+] as const;
+export type Transition = (typeof REEL_TRANSITIONS)[number];
+
+/** Ken Burns direction for a still. Videos ignore this. */
+export type ReelMotion = 'in' | 'out' | 'none';
+
+/**
+ * One entry in a reel plan — the declarative "edit decision list" the renderer
+ * executes. Modelled on the clip/transition shape used by declarative editors
+ * like editly, trimmed to what this browser renderer can honour.
+ */
+export interface ReelPlanClip {
+  /** Index into the `files` array handed to `createReel`. */
+  source: number;
+  /** Seconds on screen, including the outgoing transition. */
+  duration: number;
+  transition: Transition;
+  motion: ReelMotion;
+  /** Optional short on-screen caption for this clip. */
+  title?: string;
+}
+
+export interface ReelPlan {
+  /** Short human-readable label for the edit, e.g. "slow romantic montage". */
+  mood?: string;
+  clips: ReelPlanClip[];
+}
 
 interface Segment {
   media: Drawable;
@@ -161,10 +193,12 @@ interface Segment {
   duration: number;
   /** Cumulative start time within the reel, in seconds. */
   start: number;
-  /** Ken Burns direction: push in, or ease back out. */
-  motion: 'in' | 'out';
+  /** Ken Burns direction: push in, ease back out, or hold still. */
+  motion: ReelMotion;
   /** How this segment arrives on screen. */
   transition: Transition;
+  /** Optional on-screen caption for this segment. */
+  title?: string;
 }
 
 /**
@@ -226,6 +260,54 @@ const prepareVignette = (): HTMLCanvasElement => {
 
 const easeInOut = (t: number) => (t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2);
 
+/** Draws a segment's on-screen title, wrapped and seated in the lower third. */
+const drawTitle = (ctx: CanvasRenderingContext2D, text: string, alpha: number) => {
+  if (!text.trim() || alpha <= 0.01) return;
+
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.font = '600 78px "Space Grotesk", Inter, system-ui, sans-serif';
+
+  // Wrap to the frame width, leaving a comfortable margin.
+  const maxWidth = REEL_WIDTH * 0.82;
+  const words = text.trim().split(/\s+/);
+  const lines: string[] = [];
+  let line = '';
+  for (const word of words) {
+    const candidate = line ? `${line} ${word}` : word;
+    if (ctx.measureText(candidate).width > maxWidth && line) {
+      lines.push(line);
+      line = word;
+    } else {
+      line = candidate;
+    }
+  }
+  if (line) lines.push(line);
+
+  const lineHeight = 96;
+  const baseY = REEL_HEIGHT * 0.8 - ((lines.length - 1) * lineHeight) / 2;
+
+  lines.forEach((l, i) => {
+    const y = baseY + i * lineHeight;
+    // Soft shadow keeps text legible over any photo.
+    ctx.shadowColor = 'rgba(0,0,0,0.75)';
+    ctx.shadowBlur = 24;
+    ctx.shadowOffsetY = 3;
+    ctx.fillStyle = '#ffffff';
+    ctx.fillText(l, REEL_WIDTH / 2, y);
+  });
+
+  ctx.restore();
+};
+
+/** Coerces a planned transition name into one the renderer can actually draw. */
+const safeTransition = (name: unknown, fallback: Transition): Transition =>
+  (REEL_TRANSITIONS as readonly string[]).includes(String(name))
+    ? (String(name) as Transition)
+    : fallback;
+
 /**
  * Draws one segment as a complete frame: its blurred backdrop, then the media
  * itself centred on top, optionally offset for a slide transition.
@@ -275,23 +357,36 @@ const drawMedia = (
 export const createReel = async (
   files: File[],
   onProgress: (progress: ReelProgress) => void = () => {},
+  plan?: ReelPlan | null,
 ): Promise<ReelResult> => {
   if (files.length === 0) {
     throw new Error('Add at least one photo or video to build a reel.');
   }
 
-  const selected = files.slice(0, MAX_CLIPS);
   const transitions: Transition[] = ['fade', 'slideUp', 'grow', 'slideLeft'];
+
+  /**
+   * A plan reorders, retimes and re-styles the reel. Entries pointing at sources
+   * that don't exist are dropped, so a bad response degrades to a shorter reel
+   * rather than a broken render. With no plan we fall back to source order.
+   */
+  const planned = plan?.clips?.filter(c => files[c.source]).slice(0, MAX_CLIPS) ?? null;
+  const timeline = planned && planned.length > 0
+    ? planned.map(c => ({ file: files[c.source], clip: c }))
+    : files.slice(0, MAX_CLIPS).map(file => ({ file, clip: null as ReelPlanClip | null }));
 
   const segments: Segment[] = [];
   let cursor = 0;
 
-  for (let i = 0; i < selected.length; i++) {
-    const file = selected[i];
+  for (let i = 0; i < timeline.length; i++) {
+    const { file, clip } = timeline[i];
     onProgress({
-      message: `Preparing ${isVideoFile(file) ? 'clip' : 'photo'} ${i + 1} of ${selected.length}`,
-      value: (i / selected.length) * 0.25,
+      message: `Preparing ${isVideoFile(file) ? 'clip' : 'photo'} ${i + 1} of ${timeline.length}`,
+      value: (i / timeline.length) * 0.25,
     });
+
+    const transition = safeTransition(clip?.transition, transitions[i % transitions.length]);
+    const title = clip?.title?.trim() || undefined;
 
     try {
       if (isVideoFile(file)) {
@@ -308,7 +403,9 @@ export const createReel = async (
           /* keep whatever frame is available */
         }
         const raw = Number.isFinite(el.duration) ? el.duration : VIDEO_MIN_SECONDS;
-        const duration = Math.max(VIDEO_MIN_SECONDS, Math.min(raw, VIDEO_MAX_SECONDS));
+        // A plan may shorten a clip, but never past what the file actually holds.
+        const wanted = clip?.duration && clip.duration > 0 ? Math.min(clip.duration, raw) : raw;
+        const duration = Math.max(VIDEO_MIN_SECONDS, Math.min(wanted, VIDEO_MAX_SECONDS));
         segments.push({
           media: el,
           video: el,
@@ -316,22 +413,29 @@ export const createReel = async (
           backdrop: prepareBackdrop(el),
           duration,
           start: cursor,
-          motion: 'in',
-          transition: transitions[i % transitions.length],
+          motion: 'none',
+          transition,
+          title,
         });
         cursor += duration;
       } else {
         const img = await decodeImage(file);
+        const duration = clip?.duration && clip.duration > 0
+          ? Math.max(1.2, Math.min(clip.duration, 3.5))
+          : IMAGE_SECONDS;
         segments.push({
           media: img,
           backdrop: prepareBackdrop(img),
-          duration: IMAGE_SECONDS,
+          duration,
           start: cursor,
           // Alternating push-in / pull-back keeps a photo run from feeling uniform.
-          motion: i % 2 === 0 ? 'in' : 'out',
-          transition: transitions[i % transitions.length],
+          motion: clip?.motion === 'in' || clip?.motion === 'out' || clip?.motion === 'none'
+            ? clip.motion
+            : i % 2 === 0 ? 'in' : 'out',
+          transition,
+          title,
         });
-        cursor += IMAGE_SECONDS;
+        cursor += duration;
       }
     } catch (e) {
       console.warn('Skipping unreadable file in reel:', file.name, e);
@@ -447,8 +551,8 @@ export const createReel = async (
       ctx.fillStyle = '#000000';
       ctx.fillRect(0, 0, REEL_WIDTH, REEL_HEIGHT);
 
-      // Video keeps a steady full frame; photos get the Ken Burns move.
-      const zoom = seg.video
+      // Video and 'none' hold a steady full frame; photos get the Ken Burns move.
+      const zoom = seg.video || seg.motion === 'none'
         ? 1
         : seg.motion === 'in'
           ? ZOOM_FROM + progress * (1 - ZOOM_FROM)
@@ -458,15 +562,23 @@ export const createReel = async (
       // Bring the next segment on over the tail of this one.
       const next = segments[index + 1];
       const transitionStart = seg.duration - TRANSITION_SECONDS;
-      if (next && local > transitionStart) {
-        const k = easeInOut(Math.min((local - transitionStart) / TRANSITION_SECONDS, 1));
-        const nextZoom = next.video ? 1 : next.motion === 'in' ? ZOOM_FROM : 1;
+      const transitioning = next && local > transitionStart;
+      let k = 0;
+      if (transitioning) {
+        k = easeInOut(Math.min((local - transitionStart) / TRANSITION_SECONDS, 1));
+        const nextZoom = next.video || next.motion !== 'in' ? 1 : ZOOM_FROM;
         switch (next.transition) {
           case 'slideUp':
             drawMedia(ctx, next, nextZoom, 1, 0, (1 - k) * REEL_HEIGHT);
             break;
+          case 'slideDown':
+            drawMedia(ctx, next, nextZoom, 1, 0, -(1 - k) * REEL_HEIGHT);
+            break;
           case 'slideLeft':
             drawMedia(ctx, next, nextZoom, 1, (1 - k) * REEL_WIDTH, 0);
+            break;
+          case 'slideRight':
+            drawMedia(ctx, next, nextZoom, 1, -(1 - k) * REEL_WIDTH, 0);
             break;
           case 'grow':
             // Scales up into place, staying at or under the full-fit scale.
@@ -478,6 +590,15 @@ export const createReel = async (
       }
 
       ctx.drawImage(vignette, 0, 0);
+
+      // Titles ride above the vignette, fading with their own segment.
+      if (seg.title) {
+        const fadeIn = Math.min(local / 0.35, 1);
+        drawTitle(ctx, seg.title, fadeIn * (transitioning ? 1 - k : 1));
+      }
+      if (transitioning && next?.title) {
+        drawTitle(ctx, next.title, k);
+      }
 
       onProgress({
         message: `Recording reel — ${Math.round(elapsed)}s of ${Math.round(totalSeconds)}s`,
